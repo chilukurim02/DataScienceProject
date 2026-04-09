@@ -1,0 +1,531 @@
+#Importing the required libraries and random seeding
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+import random
+
+from sklearn.model_selection import TimeSeriesSplit, RandomizedSearchCV
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.decomposition import PCA
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.svm import SVC
+from sklearn.ensemble import RandomForestClassifier
+from xgboost import XGBClassifier
+from sklearn.inspection import permutation_importance
+from sklearn.metrics import (accuracy_score, precision_score, recall_score, f1_score, roc_auc_score, balanced_accuracy_score,
+                             matthews_corrcoef, confusion_matrix, roc_curve, precision_recall_curve)
+
+np.random.seed(42)
+random.seed(42)
+
+#Loading the dataset
+df = pd.read_csv("eurofxref-hist.csv")
+df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+df = df.dropna(subset=["Date"]).sort_values("Date").reset_index(drop=True)
+print("Original Dataset Shape:", df.shape)
+
+#Data cleaning
+currency_cols = [c for c in df.columns if c != "Date"]
+
+for c in currency_cols:
+    df[c] = pd.to_numeric(df[c], errors="coerce")
+
+all_nan_cols = [c for c in currency_cols if df[c].isna().all()]
+print("Total NaN currency columns removed:", all_nan_cols)
+
+currency_cols = [c for c in currency_cols if c not in all_nan_cols]
+df = df[["Date"] + currency_cols].copy()
+
+df[currency_cols] = df[currency_cols].interpolate(limit_direction="both")
+df[currency_cols] = df[currency_cols].ffill().bfill()
+
+#Keeping only positive columns for the safety of log transformormations
+non_positive_cols = [c for c in currency_cols if (df[c] <= 0).any()]
+if non_positive_cols:
+    print("Columns with non-positive values removed:", non_positive_cols)
+
+currency_cols = [c for c in currency_cols if c not in non_positive_cols]
+df = df[["Date"] + currency_cols].copy()
+
+#Selecting the target currency
+target = "USD"
+if target not in df.columns:
+    raise ValueError(f"Target currency '{target}' not found in dataset after cleaning.")
+
+data = df.copy()
+
+#Log price transformation
+for c in currency_cols:
+    data[c + "_log"] = np.log(data[c])
+
+#Log return calculations
+for c in currency_cols:
+    data[c + "_ret"] = data[c + "_log"].diff()
+
+data["target_ret"] = data[target + "_ret"]
+data["target_class"] = (data["target_ret"].shift(-1) > 0).astype(float)
+
+#Lag feature
+lags = [1, 2, 3, 5, 10]
+for l in lags:
+    data[f"lag_{l}"] = data["target_ret"].shift(l)
+
+#Momentum feature
+data["momentum_5"] = data[target].pct_change(5)
+data["momentum_10"] = data[target].pct_change(10)
+data["momentum_20"] = data[target].pct_change(20)
+
+#Volatility feature
+data["vol_5"] = data["target_ret"].rolling(5).std()
+data["vol_10"] = data["target_ret"].rolling(10).std()
+data["vol_20"] = data["target_ret"].rolling(20).std()
+
+data["vol_ratio_5_20"] = np.where(data["vol_20"] != 0, data["vol_5"] / data["vol_20"], np.nan)
+data["vol_ratio_10_20"] = np.where(data["vol_20"] != 0, data["vol_10"] / data["vol_20"], np.nan)
+
+#Drawdown feature
+rolling_max_20 = data[target].rolling(20).max()
+rolling_max_50 = data[target].rolling(50).max()
+
+data["drawdown_20"] = (data[target] / rolling_max_20) - 1
+data["drawdown_50"] = (data[target] / rolling_max_50) - 1
+
+#Cross market feature
+ret_cols = [c + "_ret" for c in currency_cols]
+data["market_mean"] = data[ret_cols].mean(axis=1)
+data["market_std"] = data[ret_cols].std(axis=1)
+data["market_skew"] = data[ret_cols].skew(axis=1)
+
+#Rolling correlation feature
+rolling_corr = []
+window_corr = 20
+
+for i in range(len(data)):
+    if i < window_corr:
+        rolling_corr.append(np.nan)
+    else:
+        corr = data[ret_cols].iloc[i - window_corr:i].corr()
+        upper = corr.where(np.triu(np.ones(corr.shape), k=1).astype(bool)).stack()
+        rolling_corr.append(upper.mean() if len(upper) > 0 else np.nan)
+
+data["rolling_corr"] = rolling_corr
+
+#Regime construction
+vol_threshold = data["vol_20"].quantile(0.75)
+data["regime"] = np.where(data["vol_20"] >= vol_threshold, "crisis", "calm")
+
+
+#Final dataset
+data = data.replace([np.inf, -np.inf], np.nan)
+
+feature_cols = []
+for c in data.columns:
+    if (("lag_" in c) or ("momentum_" in c) or ("vol_" in c) or ("market_" in c) or ("drawdown_" in c) or ("rolling_corr" in c)):
+        feature_cols.append(c)
+
+required_keep_cols = ["Date", target, "target_ret", "target_class", "regime"] + feature_cols
+data = data[required_keep_cols].copy()
+
+#Remove rows only based on modeling requirements
+data = data.dropna(subset=feature_cols + ["target_class"]).reset_index(drop=True)
+
+print("Final Dataset Shape:", data.shape)
+print("Feature Count:", len(feature_cols))
+
+if data.empty:
+    raise ValueError("Final dataset is empty after feature engineering and filtering.")
+
+X = data[feature_cols]
+y = data["target_class"].astype(int)
+regime = data["regime"]
+dates = data["Date"]
+
+#Exchange rate visualisation
+plt.figure(figsize=(14, 5))
+plt.plot(df["Date"], df[target])
+plt.title("USD Exchange Rate")
+plt.xlabel("Date")
+plt.ylabel("Exchange Rate")
+plt.tight_layout()
+plt.show()
+
+#Feature heatmap of correlation
+plt.figure(figsize=(12, 10))
+sns.heatmap(X.corr(), cmap="coolwarm", center=0)
+plt.title("Feature Correlation")
+plt.tight_layout()
+plt.show()
+
+#PCA Diagnostic
+imp = SimpleImputer(strategy="median")
+sc = StandardScaler()
+
+X_imp = imp.fit_transform(X)
+X_scaled = sc.fit_transform(X_imp)
+
+pca_diag = PCA().fit(X_scaled)
+
+plt.figure(figsize=(8, 4))
+plt.plot(np.cumsum(pca_diag.explained_variance_ratio_))
+plt.title("PCA Explained Variance")
+plt.xlabel("Number of Components")
+plt.ylabel("Cumulative Explained Variance")
+plt.tight_layout()
+plt.show()
+
+#Train-test split
+split = int(len(X) * 0.80)
+
+if split <= 0 or split >= len(X):
+    raise ValueError("Invalid split: dataset too small for train/test split.")
+
+X_train = X.iloc[:split].copy()
+X_test = X.iloc[split:].copy()
+y_train = y.iloc[:split].copy()
+y_test = y.iloc[split:].copy()
+regime_test = regime.iloc[split:].copy()
+
+print("X_train shape:", X_train.shape)
+print("X_test shape:", X_test.shape)
+
+if X_train.shape[0] == 0 or X_test.shape[0] == 0:
+    raise ValueError("Train or test set is empty.")
+
+#Model definitions
+models = {}
+
+models["Logistic"] = Pipeline([
+    ("imputer", SimpleImputer(strategy="median")), ("scaler", StandardScaler()), ("pca", PCA()),
+    ("model", LogisticRegression(max_iter=3000, class_weight="balanced"))
+])
+
+models["SVM"] = Pipeline([
+    ("imputer", SimpleImputer(strategy="median")), ("scaler", StandardScaler()), ("pca", PCA()),
+    ("model", SVC(probability=True))
+])
+
+models["RandomForest"] = Pipeline([
+    ("imputer", SimpleImputer(strategy="median")),
+    ("model", RandomForestClassifier(random_state=42))
+])
+
+models["XGBoost"] = Pipeline([
+    ("imputer", SimpleImputer(strategy="median")),
+    ("model", XGBClassifier(eval_metric="logloss", random_state=42, use_label_encoder=False))
+])
+
+#Hyperparameter tuning
+max_pca_components = min(X_train.shape[1], X_train.shape[0] - 1)
+pca_component_options = [0.90, 0.95] + [x for x in [5, 10, 15] if x <= max_pca_components]
+
+param_spaces = {}
+
+param_spaces["Logistic"] = {
+    "pca__n_components": pca_component_options,
+    "model__C": [0.01, 0.1, 1, 10]
+}
+
+param_spaces["SVM"] = {
+    "pca__n_components": [x for x in pca_component_options if x != 15 or x <= max_pca_components],
+    "model__C": [0.1, 1, 10],
+    "model__gamma": ["scale", 0.01]
+}
+
+param_spaces["RandomForest"] = {
+    "model__n_estimators": [200, 400, 600],
+    "model__max_depth": [None, 10, 20],
+    "model__min_samples_split": [2, 5],
+    "model__min_samples_leaf": [1, 2]
+}
+
+param_spaces["XGBoost"] = {
+    "model__n_estimators": [200, 400],
+    "model__max_depth": [3, 5, 7],
+    "model__learning_rate": [0.03, 0.1],
+    "model__subsample": [0.8, 1.0],
+    "model__colsample_bytree": [0.8, 1.0]
+}
+
+#Time-series cross-validations
+n_splits = 5
+max_possible_splits = min(n_splits, X_train.shape[0] - 1)
+
+if max_possible_splits < 2:
+    raise ValueError("Not enough training samples for TimeSeriesSplit.")
+
+tscv = TimeSeriesSplit(n_splits=max_possible_splits)
+
+best_models = {}
+
+for name in models:
+    print("Tuning:", name)
+    search = RandomizedSearchCV(
+        estimator = models[name],
+        param_distributions=param_spaces[name],
+        n_iter = min(8, np.prod([len(v) for v in param_spaces[name].values()])),
+        cv = tscv,
+        scoring = "roc_auc",
+        n_jobs = -1,
+        random_state = 42,
+        error_score = "raise"
+    )
+    search.fit(X_train, y_train)
+    best_models[name] = search.best_estimator_
+    print("Best params:", search.best_params_)
+	
+#Holdout model evaluation
+results = []
+
+for name in best_models:
+    model = best_models[name]
+    pred = model.predict(X_test)
+    prob = model.predict_proba(X_test)[:, 1]
+
+    results.append({
+        "model": name,
+        "accuracy": accuracy_score(y_test, pred),
+        "precision": precision_score(y_test, pred, zero_division=0),
+        "recall": recall_score(y_test, pred, zero_division=0),
+        "f1": f1_score(y_test, pred, zero_division=0),
+        "roc_auc": roc_auc_score(y_test, prob),
+        "balanced_accuracy": balanced_accuracy_score(y_test, pred),
+        "mcc": matthews_corrcoef(y_test, pred)
+    })
+
+results = pd.DataFrame(results)
+print(results)
+
+#Confusion matrix
+best_model_name = results.sort_values("roc_auc", ascending=False).iloc[0]["model"]
+best_model = best_models[best_model_name]
+
+pred = best_model.predict(X_test)
+cm = confusion_matrix(y_test, pred)
+
+plt.figure(figsize=(5, 4))
+sns.heatmap(cm, annot=True, fmt="d", cmap="Blues")
+plt.title(f"Confusion Matrix — {best_model_name}")
+plt.xlabel("Predicted")
+plt.ylabel("Actual")
+plt.tight_layout()
+plt.show()
+
+#ROC curve
+prob = best_model.predict_proba(X_test)[:, 1]
+fpr, tpr, _ = roc_curve(y_test, prob)
+
+plt.figure(figsize=(6, 4))
+plt.plot(fpr, tpr, label=f"AUC = {roc_auc_score(y_test, prob):.4f}")
+plt.plot([0, 1], [0, 1], "--")
+plt.title(f"ROC Curve — {best_model_name}")
+plt.xlabel("False Positive Rate")
+plt.ylabel("True Positive Rate")
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+#Calm vs crisis analysis
+rows = []
+
+for name in best_models:
+    model = best_models[name]
+    pred = model.predict(X_test)
+    prob = model.predict_proba(X_test)[:, 1]
+
+    for r in ["calm", "crisis"]:
+        mask = (regime_test == r)
+
+        if mask.sum() > 1 and y_test[mask].nunique() > 1:
+            auc_val = roc_auc_score(y_test[mask], prob[mask])
+        else:
+            auc_val = np.nan
+
+        f1_val = f1_score(y_test[mask], pred[mask], zero_division=0) if mask.sum() > 0 else np.nan
+
+        rows.append({
+            "model": name,
+            "regime": r,
+            "samples": int(mask.sum()),
+            "roc_auc": auc_val,
+            "f1": f1_val
+        })
+
+regime_results = pd.DataFrame(rows)
+print(regime_results)
+
+#Permutation feature importance
+perm = permutation_importance(
+    best_model,
+    X_test,
+    y_test,
+    n_repeats=10,
+    scoring="roc_auc",
+    random_state=42,
+    n_jobs=-1
+)
+
+imp_df = pd.DataFrame({
+    "feature": X.columns,
+    "importance": perm.importances_mean
+}).sort_values("importance", ascending=False)
+
+plt.figure(figsize=(8, 6))
+sns.barplot(data=imp_df.head(15), x="importance", y="feature")
+plt.title(f"Feature Importance — {best_model_name}")
+plt.tight_layout()
+plt.show()
+
+#Precision recall curve analysis
+prob = best_model.predict_proba(X_test)[:, 1]
+precision, recall, thresholds = precision_recall_curve(y_test, prob)
+
+plt.figure(figsize=(6, 4))
+plt.plot(recall, precision)
+plt.xlabel("Recall")
+plt.ylabel("Precision")
+plt.title(f"Precision Recall Curve — {best_model_name}")
+plt.tight_layout()
+plt.show()
+
+#Model ranking comparisions
+ranking_table = results.copy()
+ranking_table["rank_auc"] = ranking_table["roc_auc"].rank(ascending=False)
+ranking_table["rank_f1"] = ranking_table["f1"].rank(ascending=False)
+ranking_table["rank_bal_acc"] = ranking_table["balanced_accuracy"].rank(ascending=False)
+ranking_table["rank_mcc"] = ranking_table["mcc"].rank(ascending=False)
+ranking_table["mean_rank"] = ranking_table[["rank_auc", "rank_f1", "rank_bal_acc", "rank_mcc"]].mean(axis=1)
+ranking_table = ranking_table.sort_values("mean_rank")
+
+print("Model Ranking Across Metrics")
+print(ranking_table)
+
+#Feature distribution by regime
+feature_sample = feature_cols[:5]
+
+for f in feature_sample:
+    plt.figure(figsize=(6, 4))
+    sns.boxplot(x=data["regime"], y=data[f])
+    plt.title(f"Distribution of {f} by Regime")
+    plt.tight_layout()
+    plt.show()
+	
+#Correletion with target
+corr_values = []
+
+for f in feature_cols:
+    if data[f].nunique() <= 1:
+        corr = np.nan
+    else:
+        corr = np.corrcoef(data[f], data["target_ret"])[0, 1]
+    corr_values.append(corr)
+
+corr_df = pd.DataFrame({
+    "feature": feature_cols,
+    "correlation": corr_values
+}).sort_values("correlation", ascending=False)
+
+print("Top Features Positively Correlated With Returns")
+print(corr_df.head(10))
+print("Top Features Negatively Correlated With Returns")
+print(corr_df.tail(10))
+
+#Probability distribution
+plt.figure(figsize=(6, 4))
+sns.histplot(prob, bins=40, kde=True)
+plt.title("Distribution of Predicted Probabilities")
+plt.xlabel("Predicted Probability")
+plt.tight_layout()
+plt.show()
+
+#Calibration
+bins = np.linspace(0, 1, 11)
+digitized = np.digitize(prob, bins, right=True)
+
+calibration = []
+for b in range(1, len(bins) + 1):
+    mask = digitized == b
+    if mask.sum() > 0:
+        actual_rate = y_test[mask].mean()
+        predicted_rate = prob[mask].mean()
+        calibration.append((predicted_rate, actual_rate))
+
+cal_df = pd.DataFrame(calibration, columns=["predicted", "actual"])
+
+plt.figure(figsize=(6, 4))
+plt.plot(cal_df["predicted"], cal_df["actual"], marker="o")
+plt.plot([0, 1], [0, 1], "--")
+plt.xlabel("Predicted Probability")
+plt.ylabel("Actual Frequency")
+plt.title("Calibration Plot")
+plt.tight_layout()
+plt.show()
+
+#Feature variance analysis
+var_df = X.var().sort_values(ascending=False)
+print("Most Variable Features")
+print(var_df.head(10))
+
+#Random Forest stability analysis
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.model_selection import ShuffleSplit
+from sklearn.metrics import mean_squared_error
+import numpy as np
+
+target_col = df.columns[1]
+
+df_clean = df.copy()
+for col in df_clean.columns:
+    if col != 'Date':
+        df_clean[col] = pd.to_numeric(df_clean[col], errors='coerce')
+
+df_clean = df_clean.fillna(method='ffill').fillna(method='bfill')
+
+X = df_clean.drop(columns=[target_col, 'Date'])
+y = df_clean[target_col]
+
+#Stability via ShuffleSplit
+cv = ShuffleSplit(n_splits=10, test_size=0.3, random_state=42)
+
+scores = []
+for i, (tr, te) in enumerate(cv.split(X)):
+    m = RandomForestRegressor(
+        n_estimators=30,
+        max_depth=5,
+        random_state=i
+    )
+    m.fit(X.iloc[tr], y.iloc[tr])
+    scores.append(mean_squared_error(y.iloc[te], m.predict(X.iloc[te])))
+
+print("Std MSE:", round(np.std(scores), 6))
+
+#Regime-based stability
+df_clean['ret'] = df_clean[target_col].pct_change()
+df_clean['vol'] = df_clean['ret'].rolling(5).std()
+df_clean = df_clean.dropna(subset=['vol'])
+
+thr = df_clean['vol'].median()
+df_clean['regime'] = np.where(df_clean['vol'] > thr, 'crisis', 'calm')
+
+for r in ['crisis', 'calm']:
+    d = df_clean[df_clean['regime'] == r]
+    if len(d) < 20:
+        continue
+
+    Xr = d.drop(columns=[target_col, 'Date', 'ret', 'vol', 'regime'])
+    yr = d[target_col]
+
+    scores_r = []
+    for i, (tr, te) in enumerate(cv.split(Xr)):
+        m = RandomForestRegressor(
+            n_estimators=30,
+            max_depth=5,
+            random_state=i
+        )
+        m.fit(Xr.iloc[tr], yr.iloc[tr])
+        scores_r.append(mean_squared_error(yr.iloc[te], m.predict(Xr.iloc[te])))
+
+for r in ['crisis', 'calm']:
+    print(f"{r} Std MSE:", format(np.std(scores_r), ".6f"))
